@@ -1,0 +1,243 @@
+use crate::types::block::{Block, BlockHeader};
+use crate::types::merkle::MerkleTree;
+use crate::types::state::State;
+use crate::types::hash::Hashable;
+use std::collections::HashMap;
+use std::hash::Hash;
+use std::time;
+use crate::types::transaction::{SignedTransaction};
+use crate::types::hash::H256;
+
+use crate::types::block::MicroBlock;
+use crate::types::crypto::PublicKey;
+
+pub struct Blockchain {
+    pub blocks: HashMap<H256, Block>,
+    pub heights: HashMap<H256, u32>,
+    pub transactions: HashMap<H256, SignedTransaction>,
+    pub states: HashMap<H256, State>,
+    pub tip: H256,
+    pub microblocks: HashMap<H256, MicroBlock>,
+    pub current_keyblock: H256,
+    pub current_leader: Option<PublicKey>,
+    pub microblock_sequence: HashMap<H256, Vec<H256>>,
+}
+
+impl Blockchain {
+    /// Create a new blockchain, only containing the genesis block
+    pub fn new() -> Self {
+        let mut blocks: HashMap<H256, Block> = HashMap::new();
+        let parent: H256 = H256::from([0; 32]);
+        let nonce: u32 = 0;
+        let mut easy: [u8; 32] = [0; 32];
+        easy[0] = 0x04;
+        let difficulty = H256::from(easy);
+        let empty: Vec<H256> = Vec::new();
+        let merkle_root = MerkleTree::new(&empty).root();
+        let header = BlockHeader {
+            parent,
+            nonce,
+            difficulty,
+            timestamp: 0,
+            merkle_root,
+            miner_pubkey: Vec::new(),
+        };
+        let genesis = Block {
+            header,
+            data: Vec::new(),
+        };
+        let genesis_hash = genesis.hash();
+        println!("genesis hash: {:?}", genesis.hash());
+        blocks.insert(genesis_hash, genesis);
+        let mut heights: HashMap<H256, u32> = HashMap::new();
+        heights.insert(genesis_hash, 0);
+        let mut states: HashMap<H256, State> = HashMap::new();
+        let transactions: HashMap<H256, SignedTransaction> = HashMap::new();
+        let state = State::ico();
+        states.insert(genesis_hash, state);
+
+        // Bitcoin-NG initialization
+        let microblocks: HashMap<H256, MicroBlock> = HashMap::new();
+        let microblock_sequence: HashMap<H256, Vec<H256>> = HashMap::new();
+
+        Self {
+            blocks,
+            heights,
+            transactions,
+            states,
+            tip: genesis_hash,
+            // Bitcoin-NG fields
+            microblocks,
+            current_keyblock: genesis_hash,
+            current_leader: None,
+            microblock_sequence,
+        }
+    }
+
+    /// Insert a block into blockchain
+    pub fn insert(&mut self, block: &Block) {
+        let parent = block.get_parent();
+
+        let block_hash = block.hash();
+        self.blocks.insert(block_hash, block.clone());
+        let height = self.heights.get(&parent).unwrap() + 1;
+        self.heights.insert(block_hash, height);
+        let tip_height = self.heights.get(&self.tip).unwrap();
+        if height > *tip_height {
+            self.tip = block_hash;
+        }
+
+        // Update state
+    }
+
+    /// Get the last block's hash of the longest chain
+    pub fn tip(&self) -> H256 {
+        self.tip.clone()
+    }
+
+    // Get the difficulty
+    pub fn get_difficulty(&self) -> H256 {
+        let block = self.blocks.get(&self.tip).unwrap();
+        block.header.difficulty.clone()
+    }
+
+    /// Get all blocks' hashes of the longest chain, ordered from genesis to the tip
+    pub fn all_blocks_in_longest_chain(&self) -> Vec<H256> {
+        let mut blocks = Vec::new();
+        let mut current = self.tip.clone();
+        while current != H256::from([0; 32]) {
+            blocks.push(current.clone());
+            let block = self.blocks.get(&current).unwrap();
+            current = block.get_parent();
+        }
+        blocks.reverse();
+        blocks
+    }
+
+    pub fn all_transactions_in_longest_chain(&self) -> Vec<Vec<H256>> {
+        let mut transactions = Vec::new();
+        let blocks = self.all_blocks_in_longest_chain();
+        for block in blocks.iter() {
+            let block = self.blocks.get(block).unwrap();
+            let mut txs = Vec::new();
+            for tx in block.data.iter() {
+                txs.push(tx.hash());
+            }
+            transactions.push(txs);
+        }
+        transactions
+    }
+
+    pub fn insert_keyblock(&mut self, block: &Block) {
+        let block_hash = block.hash();
+        self.insert(block);
+        self.current_keyblock = block_hash;
+
+        self.current_leader = Self::extract_leader_from_block(block);
+        self.microblock_sequence.insert(block_hash, Vec::new());
+
+        println!(
+            "Keyblock inserted: {:?}, Leader: {:?}",
+            block_hash, self.current_leader
+        );
+    }
+
+
+    pub fn insert_microblock(&mut self, microblock: &MicroBlock) -> bool {
+        let current_leader = match &self.current_leader {
+            Some(leader) => leader,
+            None => {
+                println!("Error: No current leader set");
+                return false;
+            }
+        };
+
+        if microblock.header.keyblock_ref != self.current_keyblock {
+            println!(
+                "Error: Microblock references wrong keyblock. Expected: {:?}, Got: {:?}",
+                self.current_keyblock, microblock.header.keyblock_ref
+            );
+            return false;
+        }
+
+        if !Self::verify_microblock_leader_signature(microblock, current_leader) {
+            println!("Error: Microblock not signed by current leader");
+            return false;
+        }
+
+        let microblock_hash = microblock.hash();
+        self.microblocks.insert(microblock_hash, microblock.clone());
+
+        self.microblock_sequence
+            .entry(self.current_keyblock)
+            .or_insert_with(Vec::new)
+            .push(microblock_hash);
+
+        println!(
+            "Microblock inserted: {:?} (keyblock: {:?})",
+            microblock_hash, self.current_keyblock
+        );
+        true
+    }
+
+    pub fn get_current_keyblock(&self) -> H256 {
+        self.current_keyblock
+    }
+
+    pub fn get_current_leader(&self) -> Option<PublicKey> {
+        self.current_leader
+    }
+
+    pub fn get_microblocks_for_keyblock(&self, keyblock_hash: &H256) -> Option<Vec<MicroBlock>> {
+        self.microblock_sequence
+            .get(keyblock_hash)
+            .map(|hashes| {
+                hashes
+                    .iter()
+                    .filter_map(|hash| self.microblocks.get(hash).cloned())
+                    .collect()
+            })
+    }
+
+    pub fn get_microblock_count(&self) -> usize {
+        self.microblock_sequence
+            .get(&self.current_keyblock)
+            .map(|v| v.len())
+            .unwrap_or(0)
+    }
+
+    fn extract_leader_from_block(block: &Block) -> Option<PublicKey> {
+        PublicKey::from_vec(block.header.miner_pubkey.clone())
+    }
+
+    pub fn verify_microblock_leader_signature(microblock: &MicroBlock, leader: &PublicKey) -> bool {
+        use ring::signature::{UnparsedPublicKey, ED25519};
+        let signature = &microblock.header.signature;
+        let public_key = UnparsedPublicKey::new(&ED25519, leader.as_bytes());
+        let mut header_for_verification = microblock.header.clone();
+        header_for_verification.signature = Vec::new();
+        let message = bincode::serialize(&header_for_verification).unwrap();
+        public_key.verify(&message, signature).is_ok()
+    }
+}
+
+// DO NOT CHANGE THIS COMMENT, IT IS FOR AUTOGRADER. BEFORE TEST
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::block::generate_random_block;
+    use crate::types::hash::Hashable;
+
+    #[test]
+    fn insert_one() {
+        let mut blockchain = Blockchain::new();
+        let genesis_hash = blockchain.tip();
+        let block = generate_random_block(&genesis_hash);
+        blockchain.insert(&block);
+        assert_eq!(blockchain.tip(), block.hash());
+
+    }
+}
+
+// DO NOT CHANGE THIS COMMENT, IT IS FOR AUTOGRADER. AFTER TEST
